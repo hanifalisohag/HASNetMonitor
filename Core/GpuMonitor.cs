@@ -7,11 +7,23 @@ namespace HASNetMonitor.Core;
 /// GPU utilization from the generic "GPU Engine" performance counters, held in one
 /// persistent PDH query for the lifetime of the monitor.
 ///
+/// The reading uses Task Manager's aggregation: a counter is one process's use of
+/// one physical engine, so an engine's load is the sum over every process using it,
+/// and the GPU's load is the busiest engine of ANY type. Filtering to the 3D engine
+/// alone reads 0% while a video, copy or compute workload saturates another engine
+/// - exactly the divergence Task Manager's own documentation warns about.
+///
 /// Two properties are load-bearing here:
 ///
-/// 1. The query is persistent: it is opened and its counters added exactly once, and
-///    every sample is a single PdhCollectQueryData plus a bounded read of the
-///    counters - never an open/add/collect/close per tick.
+/// 1. The query is persistent: it is opened once, and every sample is a single
+///    PdhCollectQueryData plus a bounded read of the counters - never an
+///    open/add/collect/close per tick. The counter set is re-expanded only every
+///    <see cref="RefreshEveryCollects"/> collects, because instances are per-process:
+///    a process that starts after the first collect (a game, an encoder, an LLM
+///    runner) creates instances that did not exist at startup, and a one-shot
+///    expansion would never see them - the chip would sit at 0% for the whole
+///    session while Task Manager showed 99%. Refresh adds the new instances and
+///    removes the ones whose process has gone.
 ///
 /// 2. The collect is asynchronous: PdhCollectQueryData can block for far longer than
 ///    a tick on a busy GPU, and the sample thread must never wait on it. ReadPercent()
@@ -32,19 +44,24 @@ namespace HASNetMonitor.Core;
 /// </summary>
 internal sealed class GpuMonitor : IDisposable
 {
-    /// <summary>Widest-instance wildcard: one counter per running engine queue.</summary>
+    /// <summary>Widest-instance wildcard: one counter per process/engine pair.</summary>
     private static readonly string WildcardPath = @"\GPU Engine(*)\Utilization Percentage";
 
-    /// <summary>The GPU engine that carries graphics load.</summary>
-    private static readonly string ThreeD = "engtype_3D";
+    /// <summary>How often the counter set is re-expanded, in collects (~seconds).</summary>
+    internal const int RefreshEveryCollects = 10;
 
     private readonly object _gate = new();
 
     // Every field below is touched only by the worker thread, except where the
     // doc comment says the dispose path reads it too.
-    private readonly List<IntPtr> _counters = new();
+    private readonly List<CounterEntry> _counters = new();
+    private readonly HashSet<string> _knownPaths = new(StringComparer.Ordinal);
     private IntPtr _query = IntPtr.Zero;
     private int _initState; // 0 pending, 1 ready, 2 hard-disabled (NVML-only), 3 disposed
+    private int _collectsSinceRefresh;
+
+    /// <summary>One added counter and the full path it was added under.</summary>
+    private readonly record struct CounterEntry(IntPtr Handle, string Path);
 
     private double? _latest;   // the latest reading, from the async collect
     private bool _inFlight;    // a collect is running on the worker thread
@@ -187,6 +204,19 @@ internal sealed class GpuMonitor : IDisposable
         {
             EnsureInitialized();
 
+            if (_initState == 1)
+            {
+                // Instances are per-process, so the set captured at startup goes
+                // stale as processes start and exit. Re-expand periodically and
+                // add/remove only the diff; a failed expansion keeps the old set.
+                _collectsSinceRefresh++;
+                if (_collectsSinceRefresh >= RefreshEveryCollects)
+                {
+                    _collectsSinceRefresh = 0;
+                    RefreshCounters();
+                }
+            }
+
             if (_query != IntPtr.Zero && _counters.Count > 0 && TryReadMany(out double max))
             {
                 value = max;
@@ -250,11 +280,12 @@ internal sealed class GpuMonitor : IDisposable
 
         try
         {
-            // Graphics load first - the 3D engine is what "GPU" means to a user. Fall
-            // back to every engine so an unusual driver cannot leave the chip dark.
-            if (!AddWildcardCounters(_query, ThreeD, _counters))
+            // Every engine type, not just 3D: Task Manager's GPU figure is the
+            // busiest engine of any kind, and a workload on video, copy or
+            // compute engines is invisible to a 3D-only set.
+            foreach (string path in ExpandWildcardPaths())
             {
-                AddWildcardCounters(_query, null, _counters);
+                AddCounter(path);
             }
         }
         catch (Exception ex) when (ex is MarshalDirectiveException or System.ComponentModel.Win32Exception or TypeLoadException)
@@ -263,6 +294,7 @@ internal sealed class GpuMonitor : IDisposable
             NativeMethods.PdhCloseQuery(_query);
             _query = IntPtr.Zero;
             _counters.Clear();
+            _knownPaths.Clear();
             _initState = 2;
             return;
         }
@@ -276,22 +308,108 @@ internal sealed class GpuMonitor : IDisposable
         }
     }
 
-    /// <summary>
-    /// Expands the wildcard path into the concrete per-engine counter paths and adds them.
-    /// When <paramref name="instanceFilter"/> is given, only paths whose instance name
-    /// contains it are added. Returns whether anything was added.
-    /// </summary>
-    private static bool AddWildcardCounters(IntPtr query, string? instanceFilter, List<IntPtr> counters)
+    /// <summary>Adds one concrete counter path. Returns whether it was added.</summary>
+    private bool AddCounter(string path)
     {
-        // The wildcard expansion writes a multi-string of full counter paths into the
-        // caller-supplied buffer, so a raw allocation is used rather than a StringBuilder:
-        // marshalling a StringBuilder there leaves the expanded list unfilled, which
-        // silently adds a single counter instead of the whole engine list.
+        if (_knownPaths.Contains(path))
+        {
+            return false;
+        }
+
+        if (NativeMethods.PdhAddEnglishCounterW(_query, path, 0, out IntPtr counter) == 0 && counter != IntPtr.Zero)
+        {
+            _counters.Add(new CounterEntry(counter, path));
+            _knownPaths.Add(path);
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Re-expands the wildcard and reconciles the counter set with what the machine
+    /// currently exposes: instances for processes started since the last expansion
+    /// are added, instances for processes that have exited are removed. A failed or
+    /// empty expansion leaves the existing set untouched, so a transient PDH hiccup
+    /// never blanks the chip. Newly added counters report no data on the next
+    /// collect (PDH needs a baseline sample), so they join the reading one tick
+    /// after they are added.
+    /// </summary>
+    private void RefreshCounters()
+    {
+        List<string> expanded;
+        try
+        {
+            expanded = ExpandWildcardPaths();
+        }
+        catch (Exception ex) when (ex is MarshalDirectiveException or System.ComponentModel.Win32Exception or TypeLoadException)
+        {
+            return;
+        }
+
+        if (expanded.Count == 0)
+        {
+            return;
+        }
+
+        (List<string> toAdd, List<string> toRemove) = ComputeRefreshDiff(expanded, _knownPaths);
+        foreach (string path in toRemove)
+        {
+            int index = _counters.FindIndex(entry => string.Equals(entry.Path, path, StringComparison.Ordinal));
+            if (index < 0)
+            {
+                continue;
+            }
+
+            try
+            {
+                NativeMethods.PdhRemoveCounter(_counters[index].Handle);
+            }
+            catch (Exception ex) when (ex is MarshalDirectiveException or System.ComponentModel.Win32Exception)
+            {
+                // Removing a broken counter is best-effort; dropping it locally
+                // still stops it being read.
+            }
+
+            _counters.RemoveAt(index);
+            _knownPaths.Remove(path);
+        }
+
+        foreach (string path in toAdd)
+        {
+            AddCounter(path);
+        }
+    }
+
+    /// <summary>
+    /// The paths to add and remove to make <paramref name="known"/> match
+    /// <paramref name="expanded"/>. Pure, so the refresh reconciliation can be
+    /// tested without PDH.
+    /// </summary>
+    internal static (List<string> Add, List<string> Remove) ComputeRefreshDiff(
+        IReadOnlyCollection<string> expanded, IReadOnlyCollection<string> known)
+    {
+        var expandedSet = new HashSet<string>(expanded, StringComparer.Ordinal);
+        var knownSet = new HashSet<string>(known, StringComparer.Ordinal);
+        var add = expandedSet.Except(knownSet).ToList();
+        var remove = knownSet.Except(expandedSet).ToList();
+        return (add, remove);
+    }
+
+    /// <summary>
+    /// Expands the wildcard path into the concrete per-instance counter paths.
+    /// The wildcard expansion writes a multi-string of full counter paths into the
+    /// caller-supplied buffer, so a raw allocation is used rather than a StringBuilder:
+    /// marshalling a StringBuilder there leaves the expanded list unfilled, which
+    /// silently adds a single counter instead of the whole engine list.
+    /// </summary>
+    private static List<string> ExpandWildcardPaths()
+    {
         uint size = 0;
         int result = NativeMethods.PdhExpandWildCardPathW(IntPtr.Zero, WildcardPath, IntPtr.Zero, ref size, 0);
         if (result != NativeMethods.PdhMoreData || size == 0)
         {
-            return false;
+            return [];
         }
 
         IntPtr buffer = System.Runtime.InteropServices.Marshal.AllocHGlobal((int)size * 2);
@@ -300,25 +418,11 @@ internal sealed class GpuMonitor : IDisposable
             result = NativeMethods.PdhExpandWildCardPathW(IntPtr.Zero, WildcardPath, buffer, ref size, 0);
             if (result != 0)
             {
-                return false;
+                return [];
             }
 
             string expanded = System.Runtime.InteropServices.Marshal.PtrToStringUni(buffer, (int)size) ?? string.Empty;
-            foreach (string path in expanded.Split(new[] { '\0' }, StringSplitOptions.RemoveEmptyEntries))
-            {
-                if (instanceFilter is not null
-                    && path.ToUpperInvariant().Contains(instanceFilter.ToUpperInvariant()) is false)
-                {
-                    continue;
-                }
-
-                if (NativeMethods.PdhAddEnglishCounterW(query, path, 0, out IntPtr counter) == 0 && counter != IntPtr.Zero)
-                {
-                    counters.Add(counter);
-                }
-            }
-
-            return counters.Count > 0;
+            return expanded.Split(new[] { '\0' }, StringSplitOptions.RemoveEmptyEntries).ToList();
         }
         finally
         {
@@ -326,7 +430,12 @@ internal sealed class GpuMonitor : IDisposable
         }
     }
 
-    /// <summary>Collects every counter in the query once and returns the busiest reading, clamped to 100.</summary>
+    /// <summary>
+    /// Collects every counter in the query once and returns the busiest engine's
+    /// load, clamped to 100. Returns false when no counter produced a reading
+    /// (including the first collect after counters are added, which PDH answers
+    /// with no data until it has a baseline sample), so the caller falls back.
+    /// </summary>
     private bool TryReadMany(out double max)
     {
         max = 0.0;
@@ -336,27 +445,88 @@ internal sealed class GpuMonitor : IDisposable
             return false;
         }
 
-        bool any = false;
-        foreach (IntPtr counter in _counters)
+        var readings = new List<(string CounterPath, double Value)>(_counters.Count);
+        foreach (CounterEntry entry in _counters)
         {
-            double? value = ReadCounter(counter);
+            double? value = ReadCounter(entry.Handle);
             if (value.HasValue)
             {
-                any = true;
-                if (value.Value > max)
-                {
-                    max = value.Value;
-                }
+                readings.Add((entry.Path, value.Value));
             }
         }
 
-        if (!any)
+        double? aggregated = AggregateEngineLoad(readings);
+        if (aggregated is not double load)
         {
             return false;
         }
 
-        max = Numeric.Clamp(max, 0.0, 100.0);
+        max = load;
         return true;
+    }
+
+    /// <summary>
+    /// Task Manager's GPU figure from per-process/per-engine readings: sum the
+    /// readings for one physical engine across every process using it, then take
+    /// the busiest engine of any type. Taking the largest single reading instead
+    /// under-reports whenever several processes share an engine, and restricting
+    /// the sum to 3D misses workloads on other engines entirely. Returns null
+    /// when no reading is usable.
+    /// </summary>
+    internal static double? AggregateEngineLoad(IEnumerable<(string CounterPath, double Value)> readings)
+    {
+        Dictionary<string, double>? perEngine = null;
+        foreach ((string path, double value) in readings)
+        {
+            if (!Numeric.IsFinite(value))
+            {
+                continue;
+            }
+
+            perEngine ??= new Dictionary<string, double>(StringComparer.Ordinal);
+            string key = EngineKeyFor(path);
+            perEngine.TryGetValue(key, out double sum);
+            perEngine[key] = sum + Math.Max(0.0, value);
+        }
+
+        if (perEngine is null || perEngine.Count == 0)
+        {
+            return null;
+        }
+
+        double busiest = 0.0;
+        foreach (double load in perEngine.Values)
+        {
+            if (load > busiest)
+            {
+                busiest = load;
+            }
+        }
+
+        return Numeric.Clamp(busiest, 0.0, 100.0);
+    }
+
+    /// <summary>
+    /// The physical engine a counter belongs to: the instance name from
+    /// <c>luid_</c> onward, with the leading <c>pid_</c> stripped. Two counters
+    /// for the same engine used by different processes share a key, so their
+    /// readings sum; counters on different engines, adapters or engine types
+    /// never merge. An instance without a LUID is its own engine.
+    /// </summary>
+    internal static string EngineKeyFor(string counterPath)
+    {
+        int open = counterPath.IndexOf('(');
+        int close = counterPath.IndexOf(')');
+        if (open < 0 || close <= open + 1)
+        {
+            return counterPath;
+        }
+
+        string instance = counterPath.Substring(open + 1, close - open - 1);
+        int luid = instance.IndexOf("luid_", StringComparison.OrdinalIgnoreCase);
+        // Lowercased so the same engine keys identically however PDH spells the
+        // LUID prefix; the dictionary that sums per engine is ordinal.
+        return luid >= 0 ? instance.Substring(luid).ToLowerInvariant() : instance;
     }
 
     private static double? ReadCounter(IntPtr counter)
@@ -454,6 +624,7 @@ internal sealed class GpuMonitor : IDisposable
             }
 
             _counters.Clear();
+            _knownPaths.Clear();
         }
 
         if (workerStopped)

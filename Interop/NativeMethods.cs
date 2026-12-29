@@ -593,6 +593,9 @@ internal static class NativeMethods
     [DllImport("pdh.dll", EntryPoint = "PdhGetFormattedCounterValue")]
     internal static extern int PdhGetFormattedCounterValue(IntPtr hCounter, uint dwFormat, IntPtr lpdwType, ref PdhFmtCounterValue pValue);
 
+    [DllImport("pdh.dll", EntryPoint = "PdhRemoveCounter")]
+    internal static extern int PdhRemoveCounter(IntPtr hCounter);
+
     [DllImport("pdh.dll", EntryPoint = "PdhCloseQuery")]
     internal static extern int PdhCloseQuery(IntPtr hQuery);
 
